@@ -4,7 +4,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { google } from "googleapis";
 import { z } from "zod";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { Redis } from "@upstash/redis";
 import { GmailService } from "./gmail-service.js";
 import { TokenStore } from "./token-store.js";
 
@@ -484,25 +485,75 @@ function secretMatches(given: string | undefined): boolean {
 // Admin auth middleware for /setup routes
 // ---------------------------------------------------------------------------
 
-function requireAdmin(req: Request, res: Response, next: NextFunction): void {
-  const key =
-    req.query.key as string | undefined ??
-    req.headers["x-admin-key"] as string | undefined;
+// The password is posted once and never travels in a URL again (URLs land in
+// browser history and Vercel's request logs). A signed cookie carries the
+// session; five wrong passwords in an hour lock the login for that hour.
+const SESSION_MS = 12 * 60 * 60 * 1000;
+const MAX_ADMIN_FAILS = 5;
+const sign = (v: string) => createHmac("sha256", `${ADMIN_PASSWORD}|${MCP_SECRET}`).update(v).digest("hex");
+const makeSigned = (v: string) => `${v}.${sign(v)}`;
+function readSigned(token: string | undefined): string | null {
+  const i = (token || "").lastIndexOf(".");
+  if (i < 1) return null;
+  const v = token!.slice(0, i), sig = token!.slice(i + 1), want = sign(v);
+  return sig.length === want.length && timingSafeEqual(Buffer.from(sig), Buffer.from(want)) ? v : null;
+}
+const sessionOk = (req: Request) => {
+  const m = /(?:^|; )ymail_admin=([^;]+)/.exec(req.headers.cookie || "");
+  const v = readSigned(m ? decodeURIComponent(m[1]) : undefined);
+  return !!v && Number(v) > Date.now();
+};
+const lockRedis = (() => {
+  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  return url && token ? new Redis({ url, token }) : null;
+})();
+let memFails = 0;
+async function adminFails(add: boolean): Promise<number> {
+  if (!lockRedis) return add ? ++memFails : memFails;
+  if (!add) return Number((await lockRedis.get("gmail-mcp:admin-fails")) || 0);
+  const n = await lockRedis.incr("gmail-mcp:admin-fails");
+  if (n === 1) await lockRedis.expire("gmail-mcp:admin-fails", 3600);
+  return n;
+}
+const sameSecret = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-  if (key !== ADMIN_PASSWORD) {
-    res.status(401).send(`
+function loginPage(res: Response, status: number, note = ""): void {
+  res.status(status).send(`
       <html><body style="font-family:system-ui;max-width:400px;margin:80px auto;text-align:center">
         <h2>Admin Login</h2>
-        <form method="GET">
-          <input type="password" name="key" placeholder="Admin password" style="padding:8px;width:100%;box-sizing:border-box;margin-bottom:12px" />
+        ${note ? `<p style="color:#c00">${escapeHtml(note)}</p>` : ""}
+        <form method="POST" action="/setup/login">
+          <input type="password" name="key" placeholder="Admin password" autofocus style="padding:8px;width:100%;box-sizing:border-box;margin-bottom:12px" />
           <button type="submit" style="padding:8px 24px">Login</button>
         </form>
       </body></html>
     `);
-    return;
-  }
-  next();
 }
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const header = req.headers["x-admin-key"] as string | undefined;
+  if (sessionOk(req) || (header && sameSecret(header, ADMIN_PASSWORD))) return next();
+  loginPage(res, 401);
+}
+
+app.post("/setup/login", async (req: Request, res: Response) => {
+  try {
+    if ((await adminFails(false)) >= MAX_ADMIN_FAILS) return loginPage(res, 423, "Too many wrong passwords. Try again in an hour.");
+    const given = String(req.body?.key ?? "");
+    if (!sameSecret(given, ADMIN_PASSWORD)) {
+      await adminFails(true);
+      await new Promise((r) => setTimeout(r, 800));
+      return loginPage(res, 401, "Wrong password.");
+    }
+  } catch (err) {
+    console.error("[setup/login] lock check failed:", err);
+    return loginPage(res, 503, "Login is unavailable right now.");
+  }
+  const token = makeSigned(String(Date.now() + SESSION_MS));
+  res.setHeader("Set-Cookie", `ymail_admin=${encodeURIComponent(token)}; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; Secure; SameSite=Lax`);
+  res.redirect("/setup");
+});
 
 // ---------------------------------------------------------------------------
 // Setup page — manage connected Gmail accounts
@@ -510,7 +561,6 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 
 app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
   const accounts = tokenStore.listAccounts();
-  const key = _req.query.key as string;
   const message = _req.query.message as string | undefined;
 
   const accountRows = accounts.length > 0
@@ -521,7 +571,7 @@ app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
           <td>${a.email}</td>
           <td>${new Date(a.addedAt).toLocaleDateString()}</td>
           <td>
-            <form method="POST" action="/setup/remove?key=${encodeURIComponent(key)}" style="display:inline">
+            <form method="POST" action="/setup/remove" style="display:inline">
               <input type="hidden" name="email" value="${a.email}" />
               <button type="submit" onclick="return confirm('Remove ${a.email}?')" style="color:red;background:none;border:1px solid red;padding:4px 12px;cursor:pointer">Remove</button>
             </form>
@@ -555,7 +605,7 @@ app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
         <thead><tr><th>Account</th><th>Added</th><th></th></tr></thead>
         <tbody>${accountRows}</tbody>
       </table>
-      <a class="btn" href="/oauth/start?key=${encodeURIComponent(key)}">+ Add Gmail Account</a>
+      <a class="btn" href="/oauth/start">+ Add Gmail Account</a>
       <hr style="margin-top:40px;border:none;border-top:1px solid #eee" />
       <p style="color:#888;font-size:13px">
         MCP endpoint: <code>${SERVER_URL}/mcp/${MCP_SECRET}</code><br/>
@@ -568,13 +618,11 @@ app.get("/setup", requireAdmin, (_req: Request, res: Response) => {
 
 app.post("/setup/remove", requireAdmin, async (req: Request, res: Response) => {
   const email = req.body.email;
-  const key = req.query.key as string;
-
   if (email && tokenStore.hasAccount(email)) {
     await tokenStore.removeAccount(email);
-    res.redirect(`/setup?key=${encodeURIComponent(key)}&message=${encodeURIComponent(`Removed ${email}`)}`);
+    res.redirect(`/setup?message=${encodeURIComponent(`Removed ${email}`)}`);
   } else {
-    res.redirect(`/setup?key=${encodeURIComponent(key)}&message=${encodeURIComponent("Account not found")}`);
+    res.redirect(`/setup?message=${encodeURIComponent("Account not found")}`);
   }
 });
 
@@ -582,19 +630,16 @@ app.post("/setup/remove", requireAdmin, async (req: Request, res: Response) => {
 // OAuth flow — server-managed Google auth
 // ---------------------------------------------------------------------------
 
-app.get("/oauth/start", (req: Request, res: Response) => {
-  const key = req.query.key as string;
-  if (key !== ADMIN_PASSWORD) {
-    res.status(401).send("Unauthorized");
-    return;
-  }
+app.get("/oauth/start", requireAdmin, (_req: Request, res: Response) => {
 
   const oauth2 = makeOAuth2Client();
   const url = oauth2.generateAuthUrl({
     access_type: "offline",
     prompt: "consent",
     scope: SCOPES,
-    state: key, // pass admin key through OAuth flow
+    // A signed, short-lived state (never the password): the callback adds an
+    // account only for a flow this admin session started.
+    state: makeSigned(String(Date.now() + 10 * 60 * 1000)),
   });
 
   res.redirect(url);
@@ -604,17 +649,22 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
   const code = req.query.code as string;
   const state = req.query.state as string;
   const error = req.query.error as string;
+  const exp = readSigned(state);
+  if (!exp || Number(exp) < Date.now()) {
+    res.status(400).send("This sign-in link has expired. Start again from /setup.");
+    return;
+  }
 
   if (error) {
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`OAuth error: ${error}`)}`
+      `/setup?message=${encodeURIComponent(`OAuth error: ${error}`)}`
     );
     return;
   }
 
   if (!code) {
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent("No authorization code received")}`
+      `/setup?message=${encodeURIComponent("No authorization code received")}`
     );
     return;
   }
@@ -625,7 +675,7 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
 
     if (!tokens.refresh_token) {
       res.redirect(
-        `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent("No refresh token received. Try removing the app from your Google account permissions and re-adding.")}`
+        `/setup?message=${encodeURIComponent("No refresh token received. Try removing the app from your Google account permissions and re-adding.")}`
       );
       return;
     }
@@ -638,7 +688,7 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
 
     if (!email) {
       res.redirect(
-        `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent("Could not determine email address")}`
+        `/setup?message=${encodeURIComponent("Could not determine email address")}`
       );
       return;
     }
@@ -646,12 +696,12 @@ app.get("/oauth/callback", async (req: Request, res: Response) => {
     await tokenStore.addAccount(email, tokens.refresh_token);
 
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`Successfully connected ${email}`)}`
+      `/setup?message=${encodeURIComponent(`Successfully connected ${email}`)}`
     );
   } catch (err: any) {
     console.error("[oauth/callback] Error:", err);
     res.redirect(
-      `/setup?key=${encodeURIComponent(state)}&message=${encodeURIComponent(`Error: ${err.message}`)}`
+      `/setup?message=${encodeURIComponent(`Error: ${err.message}`)}`
     );
   }
 });
